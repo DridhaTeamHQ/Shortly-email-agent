@@ -162,6 +162,7 @@ export type BounceCheck = {
   bounced: number;
   complained: number;
   blind: boolean;           // true when no SES events have ever been recorded
+  statsSource?: "live" | "snapshot" | "legacy" | "none"; // where the numbers came from
   reason?: string;
 };
 
@@ -184,52 +185,14 @@ export async function checkBounceRate(supabase: any): Promise<BounceCheck> {
   const allowBlind = flag("SEND_ALLOW_BLIND", "0") === "1";
   const since = new Date(Date.now() - windowDays * 24 * 60 * 60 * 1000).toISOString();
 
-  // Bounces count only when Permanent. SES's reputation metric is hard bounces;
-  // a full mailbox (Transient) bouncing every morning is not a list problem and
-  // must not be able to halt every send on its own.
-  //
-  // Nor do sends SES blocked itself: Auto Validation (EmailValidationSuppressed)
-  // and the account suppression list never reach a mailbox, so no provider saw
-  // a bounce. Counting them would let SES doing its job pause our sending.
-  const PREVENTED = "(EmailValidationSuppressed,OnAccountSuppressionList,Suppressed)";
-  const countOf = async (eventType: string): Promise<number> => {
-    let query = supabase
-      .from("email_events")
-      .select("id", { count: "exact", head: true })
-      .gte("received_at", since)
-      .eq("event_type", eventType);
-    if (eventType === "bounce") {
-      query = query.eq("bounce_type", "Permanent").or(`bounce_sub.is.null,bounce_sub.not.in.${PREVENTED}`);
-    }
-    if (eventType === "prevented") {
-      query = supabase
-        .from("email_events")
-        .select("id", { count: "exact", head: true })
-        .gte("received_at", since)
-        .eq("event_type", "bounce")
-        .in("bounce_sub", PREVENTED.slice(1, -1).split(","));
-    }
-    const { count } = await query;
-    return count ?? 0;
-  };
-
-  let delivered = 0;
-  let bounced = 0;
-  let complained = 0;
-  let blockedBySes = 0;
-  let recentSends = 0;
+  // One database call for all five numbers (send_guard_stats). The old path
+  // asked four separate count questions; on cold mornings they ran past the
+  // API's 8 s statement_timeout, came back as null, were read as 0, and the
+  // "sent but silent" rule then blocked the whole 9:00 send. A read failure is
+  // now an ERROR (fail closed, honest reason), never a zero.
+  let stats: GuardStats;
   try {
-    const { count: sendCount } = await supabase
-      .from("article_deliveries")
-      .select("id", { count: "exact", head: true })
-      .gte("created_at", since);
-    recentSends = sendCount ?? 0;
-    [delivered, bounced, complained, blockedBySes] = await Promise.all([
-      countOf("delivery"),
-      countOf("bounce"),
-      countOf("complaint"),
-      countOf("prevented"),
-    ]);
+    stats = await readGuardStats(supabase, since, windowDays);
   } catch (error) {
     // Never let a telemetry read failure become a silent green light.
     return {
@@ -239,9 +202,11 @@ export async function checkBounceRate(supabase: any): Promise<BounceCheck> {
       bounced: 0,
       complained: 0,
       blind: true,
-      reason: `could not read send telemetry: ${String(error).slice(0, 160)}`,
+      statsSource: "none",
+      reason: `could not read send telemetry: ${String(error).slice(0, 300)}`,
     };
   }
+  const { delivered, bounced, complained, blockedBySes, recentSends } = stats;
 
   const total = delivered + bounced;
   if (total === 0) {
@@ -256,6 +221,7 @@ export async function checkBounceRate(supabase: any): Promise<BounceCheck> {
       bounced,
       complained,
       blind: true,
+      statsSource: stats.source,
       reason: sentButSilent && !allowBlind
         ? `${recentSends} messages were sent in the last ${windowDays} days and NOT ONE ` +
           `delivery or bounce event came back. That is the broken-feedback signature that let a ` +
@@ -279,6 +245,7 @@ export async function checkBounceRate(supabase: any): Promise<BounceCheck> {
     bounced,
     complained,
     blind: false,
+    statsSource: stats.source,
     reason: bouncesTrip
       ? `hard-bounce rate ${rate.toFixed(2)}% is at or above the ${abortPct}% abort threshold ` +
         `(SES reviews at 5%). Clean the list before sending again.`
@@ -287,4 +254,129 @@ export async function checkBounceRate(supabase: any): Promise<BounceCheck> {
         `abort threshold (SES reviews at 0.1%). Stop and check which batch the complaints came from.`
       : undefined,
   };
+}
+
+// ---- guard telemetry reads ------------------------------------------------
+
+export type GuardStats = {
+  delivered: number;
+  bounced: number;
+  complained: number;
+  blockedBySes: number;
+  recentSends: number;
+  source: "live" | "snapshot" | "legacy";
+};
+
+const PREVENTED_SUBS = ["EmailValidationSuppressed", "OnAccountSuppressionList", "Suppressed"];
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+// deno-lint-ignore no-explicit-any
+function statsFromJson(j: any, source: GuardStats["source"]): GuardStats {
+  const n = (v: unknown) => {
+    const x = Number(v);
+    if (!Number.isFinite(x)) throw new Error(`bad guard stat value: ${String(v)}`);
+    return x;
+  };
+  return {
+    delivered: n(j?.delivered),
+    bounced: n(j?.bounced),
+    complained: n(j?.complained),
+    blockedBySes: n(j?.blocked_by_ses),
+    recentSends: n(j?.recent_sends),
+    source,
+  };
+}
+
+/**
+ * Read the guard's numbers, in this order:
+ *   1. live   -- RPC send_guard_stats (one call, indexed), retried with backoff
+ *   2. snapshot -- send_guard_snapshot, refreshed every 15 min by pg_cron
+ *                 (08:45 IST run = the "check before 9"); used only if fresh
+ *                 and for the same lookback window
+ *   3. legacy -- the old separate counts, used only if the RPC is not deployed
+ * Throws if none of them gives real numbers. Never returns made-up zeros.
+ */
+// deno-lint-ignore no-explicit-any
+export async function readGuardStats(supabase: any, since: string, windowDays: number): Promise<GuardStats> {
+  const tries = Math.max(1, num("SEND_GUARD_RETRIES", 3));
+  const waitMs = Math.max(0, num("SEND_GUARD_RETRY_WAIT_MS", 3000));
+  const maxAgeMin = num("SEND_GUARD_SNAPSHOT_MAX_AGE_MIN", 60);
+  const problems: string[] = [];
+  let rpcMissing = false;
+  let liveFailures = 0;
+  let lastLiveError = "";
+
+  // 1) live
+  for (let i = 0; i < tries; i++) {
+    const { data, error } = await supabase.rpc("send_guard_stats", { p_since: since });
+    if (!error && data) {
+      try {
+        return statsFromJson(data, "live");
+      } catch (e) {
+        problems.push(String(e));
+        break;
+      }
+    }
+    lastLiveError = error?.message ?? "empty reply";
+    liveFailures++;
+    // PGRST202 = function not found (migration not applied yet): no point retrying.
+    if (error?.code === "PGRST202") {
+      rpcMissing = true;
+      break;
+    }
+    if (i < tries - 1) await sleep(waitMs * (i + 1));
+  }
+  if (liveFailures > 0) {
+    problems.push(`live: ${liveFailures} tries failed (${lastLiveError.slice(0, 80)})`);
+  }
+
+  // 2) snapshot
+  const { data: snap, error: snapErr } = await supabase
+    .from("send_guard_snapshot")
+    .select("window_days,stats,computed_at")
+    .eq("id", 1)
+    .maybeSingle();
+  if (snapErr) {
+    problems.push(`snapshot: ${snapErr.message}`);
+  } else if (!snap) {
+    problems.push("snapshot: none stored");
+  } else {
+    const ageMin = (Date.now() - Date.parse(snap.computed_at)) / 60000;
+    if (snap.window_days !== windowDays) {
+      problems.push(`snapshot: window ${snap.window_days}d != ${windowDays}d`);
+    } else if (!(ageMin <= maxAgeMin)) {
+      problems.push(`snapshot: ${Math.round(ageMin)} min old (max ${maxAgeMin})`);
+    } else {
+      return statsFromJson(snap.stats, "snapshot");
+    }
+  }
+
+  // 3) legacy separate counts -- only while the RPC is not deployed.
+  if (rpcMissing) {
+    const PREVENTED = `(${PREVENTED_SUBS.join(",")})`;
+    const countOf = async (kind: "delivery" | "bounce" | "complaint" | "prevented"): Promise<number> => {
+      let q = supabase.from("email_events").select("id", { count: "exact", head: true }).gte("received_at", since);
+      if (kind === "bounce") {
+        q = q.eq("event_type", "bounce").eq("bounce_type", "Permanent")
+          .or(`bounce_sub.is.null,bounce_sub.not.in.${PREVENTED}`);
+      } else if (kind === "prevented") {
+        q = q.eq("event_type", "bounce").in("bounce_sub", PREVENTED_SUBS);
+      } else {
+        q = q.eq("event_type", kind);
+      }
+      const { count, error } = await q;
+      if (error || count == null) throw new Error(`${kind} count failed: ${error?.message ?? "no count"}`);
+      return count;
+    };
+    const { count: sends, error: sendErr } = await supabase
+      .from("article_deliveries").select("id", { count: "exact", head: true }).gte("created_at", since);
+    if (sendErr || sends == null) throw new Error(`send count failed: ${sendErr?.message ?? "no count"}`);
+    const [delivered, bounced, complained, blockedBySes] = await Promise.all([
+      countOf("delivery"), countOf("bounce"), countOf("complaint"), countOf("prevented"),
+    ]);
+    return { delivered, bounced, complained, blockedBySes, recentSends: sends, source: "legacy" };
+  }
+
+  throw new Error(problems.join("; ").slice(0, 400));
 }
